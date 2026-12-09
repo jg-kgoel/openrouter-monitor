@@ -1,0 +1,178 @@
+name: OpenRouter public data refresh
+'on':
+  workflow_dispatch:
+  schedule:
+    - cron: '17 10 * * *'
+permissions:
+  contents: write
+concurrency:
+  group: openrouter-refresh
+  cancel-in-progress: false
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch and cache public market data
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, os, time, urllib.request, urllib.parse
+          from datetime import date, datetime, timedelta, timezone
+          from pathlib import Path
+          from bisect import bisect_right
+          from math import isfinite
+          BASE = 'https://openrouter.ai/api/v1/'
+          ROOT = Path('data')
+          ROOT.mkdir(exist_ok=True)
+          START = date(2025, 1, 1)
+          NOW = datetime.now(timezone.utc)
+          END = NOW.date() - timedelta(days=1)
+          DAY = timedelta(days=1)
+          KEY = os.environ['OPENROUTER_API_KEY']
+          if not KEY:
+              raise SystemExit('Missing OPENROUTER_API_KEY repository secret')
+          def fetch(path, params=None, auth=False):
+              url = BASE + path + ('?' + urllib.parse.urlencode(params) if params else '')
+              headers = {'Accept': 'application/json', 'User-Agent': 'public-rankings-cache/1.0'}
+              if auth:
+                  headers['Authorization'] = 'Bearer ' + KEY
+              req = urllib.request.Request(url, headers=headers)
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(req, timeout=90) as resp:
+                          return json.load(resp)
+                  except urllib.error.HTTPError as exc:
+                      if exc.code not in (429, 500, 502, 503, 504) or attempt == 2:
+                          raise RuntimeError(f'{path}: HTTP {exc.code}') from None
+                      time.sleep(5 * (attempt + 1))
+          def load(name, default):
+              f = ROOT / name
+              return json.loads(f.read_text()) if f.exists() else default
+          def save(name, value):
+              (ROOT / name).write_text(json.dumps(value, separators=(',', ':'), allow_nan=False) + '\n')
+          def days(a,b):
+              while a <= b:
+                  yield a
+                  a += DAY
+          def number(x):
+              try:
+                  n = float(x)
+                  return n if isfinite(n) and n >= 0 else None
+              except (TypeError, ValueError):
+                  return None
+          history = load('usage.json', {'days': {}})['days']
+          # Fetch absent days and re-fetch the last three complete UTC dates for revisions.
+          wanted = [d for d in days(START, END) if d.isoformat() not in history or d >= END - 2*DAY]
+          batches = []
+          for d in wanted:
+              if not batches or d != batches[-1][-1] + DAY or len(batches[-1]) >= 30:
+                  batches.append([])
+              batches[-1].append(d)
+          for batch in batches:
+              start, end = batch[0], batch[-1]
+              obj = fetch('datasets/rankings-daily', {'start_date':str(start), 'end_date':str(end)}, auth=True)
+              grouped = {}
+              for row in obj['data']:
+                  d = date.fromisoformat(row['date'])
+                  if not start <= d <= end:
+                      raise ValueError('Unexpected date returned by API')
+                  slug = row['model_permaslug']
+                  tokens = int(row['total_tokens'])
+                  if tokens < 0 or slug in grouped.setdefault(str(d), {}):
+                      raise ValueError('Negative or duplicate usage row')
+                  grouped[str(d)][slug] = tokens
+              for d, rows in grouped.items():
+                  history[d] = {'tokens':rows,'meta':obj['meta']}
+              time.sleep(2.1)
+          price_history = load('prices.json', {'snapshots':{}})['snapshots']
+          models = fetch('models')['data']
+          snapshot = {}
+          for m in models:
+              p = m.get('pricing') or {}
+              prompt, completion = number(p.get('prompt')), number(p.get('completion'))
+              if prompt is None or completion is None:
+                  continue
+              # Catalog price fields are dollars per token, converted to dollars per million.
+              read, write = number(p.get('input_cache_read')), number(p.get('input_cache_write'))
+              record = {'input':prompt*1e6,'output':completion*1e6,
+                        'cache_read':None if read is None else read*1e6,
+                        'cache_write':None if write is None else write*1e6}
+              for slug in {m.get('id'), m.get('canonical_slug')} - {None, ''}:
+                  snapshot[slug] = record
+          if not snapshot:
+              raise ValueError('Empty model pricing snapshot')
+          price_history[str(NOW.date())] = snapshot
+          # Publish a fixed scenario, not observed spend. Cache hit assumption applies to input.
+          OUTPUT = .01
+          CACHE = .90
+          timeline = {}
+          for d, snap in sorted(price_history.items()):
+              for slug, prices in snap.items():
+                  timeline.setdefault(slug, []).append((d, prices))
+          def reference(slug, d):
+              items = timeline.get(slug, [])
+              if not items:
+                  return None, False
+              index = bisect_right([x[0] for x in items], d) - 1
+              backfill = index < 0
+              p = items[max(0,index)][1]
+              # Missing cache quote => use fresh input, not zero.
+              c = p['input'] if p['cache_read'] is None else p['cache_read']
+              return (1-OUTPUT)*((1-CACHE)*p['input']+CACHE*c)+OUTPUT*p['output'], backfill
+          GROUPS = ('openai','anthropic','google','deepseek','all')
+          daily = {}
+          for d, entry in sorted(history.items()):
+              metrics = {g:[0,0,0.0,0] for g in GROUPS}
+              for slug, q in entry['tokens'].items():
+                  group = slug.split('/')[0]
+                  p, backfill = reference(slug,d)
+                  for g in (['all',group] if group in GROUPS[:-1] else ['all']):
+                      row = metrics[g]
+                      row[0] += q
+                      if p is not None:
+                          row[1] += q
+                          row[2] += q*p/1e6
+                          row[3] += q if backfill else 0
+              daily[d] = metrics
+          rolling = []
+          for d in days(START+29*DAY, END):
+              window = [daily.get(str(x)) for x in days(d-29*DAY,d)]
+              if any(x is None for x in window):
+                  continue
+              groups = {}
+              for g in GROUPS:
+                  q, covered, spend, backfill = [sum(x[g][i] for x in window) for i in range(4)]
+                  groups[g] = {'tokens':q,'priced_tokens':covered,
+                     'estimated_covered_spend_usd':round(spend,2) if covered else None,
+                     'weighted_cost_usd_per_million':round(spend*1e6/covered,8) if covered else None,
+                     'pricing_coverage':round(covered/q,6) if q else None,
+                     'backfilled_price_token_share':round(backfill/covered,6) if covered else None}
+              rolling.append({'date':str(d),'groups':groups})
+          latest = max(history) if history else None
+          meta = {'updated_at':NOW.isoformat(),'latest_usage_date':latest,
+                  'source':'OpenRouter (https://openrouter.ai/rankings)',
+                  'source_as_of':history[latest]['meta'].get('as_of') if latest else None,
+                  'license':'CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)',
+                  'price_source':'https://openrouter.ai/api/v1/models',
+                  'output_fraction_assumption':OUTPUT,'input_cache_hit_assumption':CACHE,
+                  'notes':'Estimated gross bill for priced tokens only, not actual spend. Unpriced and other tokens excluded from spend and cost, included in all-token totals. Developer counts cover only separately ranked models. Historical dates before a model first has a quote use its first available quote and are flagged. Catalog quotes are not observed effective prices. Cache-write, request fees, discounts and BYOK adjustments excluded. Missing dates are not zero-filled.'}
+          save('usage.json', {'meta':meta,'days':history})
+          save('prices.json', {'meta':meta,'snapshots':price_history})
+          save('rolling30.json', {'meta':meta,'data':rolling})
+          save('latest.json', {'meta':meta,'latest':rolling[-1] if rolling else None,'data':rolling[-90:]})
+          print(f'Cached {len(history)} usage days, {len(price_history)} pricing snapshots, {len(rolling)} rolling observations')
+          PY
+      - name: Commit refreshed public data
+        shell: bash
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add data/
+          if ! git diff --cached --quiet; then
+            git commit -m 'Refresh OpenRouter aggregate market data'
+            git push
+          fi
