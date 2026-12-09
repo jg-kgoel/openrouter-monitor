@@ -1,129 +1,128 @@
-                     'weighted_cost_usd_per_million':round(spend*1e6/covered,8) if covered else None,
-                     'pricing_coverage':round(covered/q,6) if q else None,
-                     'backfilled_price_token_share':round(backfill/covered,6) if covered else None}
-              rolling.append({'date':str(d),'groups':groups})
-          latest = max(history) if history else None
-          meta = {'updated_at':NOW.isoformat(),'latest_usage_date':latest,
-                  'source':'OpenRouter (https://openrouter.ai/rankings)',
-                  'source_as_of':history[latest]['meta'].get('as_of') if latest else None,
-                  'license':'CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)',
-                  'price_source':'https://openrouter.ai/api/v1/models',
-                  'output_fraction_assumption':OUTPUT,'input_cache_hit_assumption':CACHE,
-                  'notes':'Estimated gross bill for priced tokens only, not actual spend. Unpriced and other tokens excluded from spend and cost, included in all-token totals. Developer counts cover only separately ranked models. Historical dates before a model first has a quote use its first available quote and are flagged. Catalog quotes are not observed effective prices. Cache-write, request fees, discounts and BYOK adjustments excluded. Missing dates are not zero-filled.'}
-          daily_rows = []
-          for d, metrics in sorted(daily.items()):
-              groups = {}
-              for g, (q, covered, spend, backfill) in metrics.items():
-                  groups[g] = {'tokens':q,'priced_tokens':covered,
-                     'estimated_covered_spend_usd':spend if covered else None,
-                     'weighted_cost_usd_per_million':spend*1e6/covered if covered else None,
-                     'pricing_coverage':covered/q if q else None,
-                     'backfilled_price_token_share':backfill/covered if covered else None}
-              groups['all']['top50_coverage'] = (1-history[d]['tokens'].get('other',0)/groups['all']['tokens']) if groups['all']['tokens'] else None
-              daily_rows.append({'date':d,'groups':groups})
-          save('daily.json', {'meta':meta,'data':daily_rows})
-          save('usage.json', {'meta':meta,'days':history})
-          save('prices.json', {'meta':meta,'snapshots':price_history})
-          save('rolling30.json', {'meta':meta,'data':rolling})
-          save('latest.json', {'meta':meta,'latest':rolling[-1] if rolling else None,'data':rolling[-90:]})
-          print(f'Cached {len(history)} usage days, {len(price_history)} pricing snapshots, {len(rolling)} rolling observations')
-          # Provider directory is a snapshot of rounded public display counts, not a UTC dataset.
-          from html.parser import HTMLParser
-          import re
-          from collections import Counter
-          class TableParser(HTMLParser):
-              def __init__(self):
-                  super().__init__(); self.rows=[]; self.row=None; self.cell=None
-              def handle_starttag(self, tag, attrs):
-                  if tag=='tr': self.row=[]
-                  elif tag in ('td','th') and self.row is not None: self.cell=[]
-              def handle_data(self, data):
-                  if self.cell is not None: self.cell.append(data)
-              def handle_endtag(self, tag):
-                  if tag in ('td','th') and self.cell is not None and self.row is not None:
-                      self.row.append(' '.join(' '.join(self.cell).split())); self.cell=None
-                  elif tag=='tr' and self.row is not None:
-                      self.rows.append(self.row); self.row=None; self.cell=None
-          def parse_volume(v):
-              m=re.fullmatch(r'([0-9]+(?:\.[0-9]+)?)\s*([KMBTQ]?)',v.replace(',','').strip(),re.I)
-              return float(m[1])*{'':1,'K':1e3,'M':1e6,'B':1e9,'T':1e12,'Q':1e15}[m[2].upper()] if m else None
-          def parse_providers(html):
-              parser=TableParser(); parser.feed(html); header=None; out={}
-              for r in parser.rows:
-                  lowered=[x.lower() for x in r]
-                  if 'provider' in lowered and 'daily tokens' in lowered and 'monthly tokens' in lowered:
-                      header=(lowered.index('provider'),lowered.index('daily tokens'),lowered.index('monthly tokens')); continue
-                  if header is None or len(r)<=max(header): continue
-                  n,a,b=(r[i] for i in header)
-                  q,m=parse_volume(a),parse_volume(b)
-                  if n and q is not None and n not in out: out[n]={'daily_tokens':q,'monthly_tokens':m}
-              if len(out)<20: raise ValueError('Provider table missing or incomplete; no volume observation saved')
-              return out
-          infra=load('infrastructure.json',{'basket':[],'snapshots':{}})
-          # Freeze basket on first successful run: up to 3 most-used active models per author.
-          # Use catalog IDs for the endpoint and retain canonical IDs for version auditing.
-          if not infra['basket']:
-              totals=Counter()
-              for d in sorted(history)[-30:]: totals.update(history[d]['tokens'])
-              for author in GROUPS[:-1]:
-                  candidates=[m for m in models if str(m.get('id','')).startswith(author+'/')]
-                  candidates.sort(key=lambda m:max(totals[m['id']],totals[m.get('canonical_slug') or m['id']]),reverse=True)
-                  seen=set()
-                  for m in candidates:
-                      canonical=m.get('canonical_slug') or m['id']
-                      if canonical in seen: continue
-                      seen.add(canonical)
-                      infra['basket'].append({'id':m['id'],'canonical_slug':canonical})
-                      if len(seen)>=3: break
-          stamp=str(NOW.date())
-          current=infra['snapshots'].get(stamp, {})
-          obs={'observed_at':NOW.isoformat(),'providers':current.get('providers',{}),'endpoints':dict(current.get('endpoints',{})),'errors':[]}
-          try:
-              req=urllib.request.Request('https://openrouter.ai/providers',headers={'User-Agent':'Mozilla/5.0','Accept':'text/html'})
-              with paced_open(req) as resp: providers=parse_providers(resp.read().decode('utf-8'))
-              obs['providers']=providers
-              obs['provider_observed_at']=datetime.now(timezone.utc).isoformat()
-          except Exception as exc:
-              obs['provider_observed_at']=current.get('provider_observed_at')
-              obs['errors'].append('Provider directory: '+type(exc).__name__+' (unavailable or changed markup)')
-          # Keep each endpoint separately, including region/quantization. Never treat missing as zero.
-          active={m['id']:m.get('canonical_slug') or m['id'] for m in models}
-          for item in infra['basket'][:21]:
-              mid=item['id']; canonical=item['canonical_slug']
-              if active.get(mid)!=canonical:
-                  obs['endpoints'].pop(mid,None)
-                  obs['errors'].append(mid+': retired or version changed; no substitution')
-                  continue
+name: OpenRouter public data refresh
+'on':
+  workflow_dispatch:
+  schedule:
+    - cron: '17 10 * * *'
+permissions:
+  contents: write
+concurrency:
+  group: openrouter-refresh
+  cancel-in-progress: false
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch and cache public market data
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, os, time, urllib.request, urllib.parse, urllib.error
+          from datetime import date, datetime, timedelta, timezone
+          from pathlib import Path
+          from bisect import bisect_right
+          from math import isfinite
+          BASE = 'https://openrouter.ai/api/v1/'
+          ROOT = Path('data')
+          ROOT.mkdir(exist_ok=True)
+          START = date(2025, 1, 1)
+          NOW = datetime.now(timezone.utc)
+          END = NOW.date() - timedelta(days=1)
+          DAY = timedelta(days=1)
+          KEY = os.environ['OPENROUTER_API_KEY']
+          if not KEY:
+              raise SystemExit('Missing OPENROUTER_API_KEY repository secret')
+          attempts = 0
+          last_call = 0.0
+          def paced_open(req):
+              global attempts, last_call
+              if attempts >= 150:
+                  raise RuntimeError('Per-run HTTP attempt budget exhausted')
+              time.sleep(max(0, 2.1 - (time.monotonic()-last_call)))
+              attempts += 1
+              last_call = time.monotonic()
+              return urllib.request.urlopen(req, timeout=45)
+          def fetch(path, params=None, auth=False):
+              url = BASE + path + ('?' + urllib.parse.urlencode(params) if params else '')
+              headers = {'Accept': 'application/json', 'User-Agent': 'public-rankings-cache/1.0'}
+              if auth:
+                  headers['Authorization'] = 'Bearer ' + KEY
+              req = urllib.request.Request(url, headers=headers)
+              for attempt in range(3):
+                  try:
+                      with paced_open(req) as resp:
+                          return json.load(resp)
+                  except urllib.error.HTTPError as exc:
+                      if exc.code not in (429, 500, 502, 503, 504) or attempt == 2:
+                          raise RuntimeError(f'{path}: HTTP {exc.code}') from None
+                      time.sleep(5 * (attempt + 1))
+          def load(name, default):
+              f = ROOT / name
+              return json.loads(f.read_text()) if f.exists() else default
+          def save(name, value):
+              (ROOT / name).write_text(json.dumps(value, separators=(',', ':'), allow_nan=False) + '\n')
+          def days(a,b):
+              while a <= b:
+                  yield a
+                  a += DAY
+          def number(x):
               try:
-                  data=fetch('models/'+urllib.parse.quote(mid,safe='/:')+'/endpoints',auth=True)['data']
-                  entries=[]
-                  for ep in data['endpoints']:
-                      pricing=ep.get('pricing') or {}
-                      px={k:(number(pricing.get(k))*1e6 if number(pricing.get(k)) is not None else None) for k in ('prompt','completion','input_cache_read','input_cache_write')}
-                      lp=ep.get('latency_last_30m') or {}; tp=ep.get('throughput_last_30m') or {}
-                      entries.append({'provider':ep.get('provider_name'),'tag':ep.get('tag'),'name':ep.get('name'),'quantization':ep.get('quantization'),'context_length':ep.get('context_length'),'pricing':px,'latency':{k:number(lp.get(k)) for k in ('p50','p75','p90','p99')},'throughput':{k:number(tp.get(k)) for k in ('p50','p75','p90','p99')},'uptime_1d':number(ep.get('uptime_last_1d')),'uptime_30m':number(ep.get('uptime_last_30m')),'uptime_5m':number(ep.get('uptime_last_5m')),'status':ep.get('status')})
-                  obs['endpoints'][mid]={'observed_at':datetime.now(timezone.utc).isoformat(),'canonical_slug':canonical,'rows':entries}
-              except Exception as exc: obs['errors'].append(mid+': '+type(exc).__name__)
-          # Preserve every earlier date; same-day reruns merge successful observations.
-          infra['snapshots'][stamp]=obs
-          infra['meta']={'updated_at':NOW.isoformat(),'http_attempts':attempts,'source':'https://openrouter.ai/providers and https://openrouter.ai/docs/api/api-reference/endpoints/list-all-endpoints-for-a-model','notes':'All dates retained; same-day reruns merge latest successful observations. Provider displayed daily/monthly counts are rounded snapshots, not confirmed UTC-day totals. Endpoint latency/throughput last 30 minutes; uptime last day. No historical backfill. Snapshot timestamps are actual observation date, not prior day. Missing observations not zero-filled.'}
-          save('infrastructure.json',infra)
-          print('Infrastructure snapshots:',len(infra['snapshots']),'HTTP attempts:',attempts,'Warnings:',len(obs['errors']))
-          for warning in obs['errors']: print('WARNING:',warning)
-          PY
-      - name: Aggregate yesterday from public endpoint archive
-        shell: bash
-        run: |
-          if ! python scripts/archive_performance.py; then
-            echo "::warning::Historical endpoint archive unavailable; retaining existing data"
-          fi
-      - name: Commit refreshed public data
-        shell: bash
-        run: |
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add data/
-          if ! git diff --cached --quiet; then
-            git commit -m 'Refresh OpenRouter aggregate market data'
-            git push
-          fi
+                  n = float(x)
+                  return n if isfinite(n) and n >= 0 else None
+              except (TypeError, ValueError):
+                  return None
+          history = load('usage.json', {'days': {}})['days']
+          # Fetch absent days and re-fetch the last three complete UTC dates for revisions.
+          wanted = [d for d in days(START, END) if d.isoformat() not in history or d >= END - 2*DAY]
+          batches = []
+          for d in wanted:
+              if not batches or d != batches[-1][-1] + DAY or len(batches[-1]) >= 30:
+                  batches.append([])
+              batches[-1].append(d)
+          for batch in batches:
+              start, end = batch[0], batch[-1]
+              obj = fetch('datasets/rankings-daily', {'start_date':str(start), 'end_date':str(end)}, auth=True)
+              grouped = {}
+              for row in obj['data']:
+                  d = date.fromisoformat(row['date'])
+                  if not start <= d <= end:
+                      raise ValueError('Unexpected date returned by API')
+                  slug = row['model_permaslug']
+                  tokens = int(row['total_tokens'])
+                  if tokens < 0 or slug in grouped.setdefault(str(d), {}):
+                      raise ValueError('Negative or duplicate usage row')
+                  grouped[str(d)][slug] = tokens
+              for d, rows in grouped.items():
+                  history[d] = {'tokens':rows,'meta':obj['meta']}
+          price_history = load('prices.json', {'snapshots':{}})['snapshots']
+          models = fetch('models')['data']
+          snapshot = {}
+          for m in models:
+              p = m.get('pricing') or {}
+              prompt, completion = number(p.get('prompt')), number(p.get('completion'))
+              if prompt is None or completion is None:
+                  continue
+              # Catalog price fields are dollars per token, converted to dollars per million.
+              read, write = number(p.get('input_cache_read')), number(p.get('input_cache_write'))
+              record = {'input':prompt*1e6,'output':completion*1e6,
+                        'cache_read':None if read is None else read*1e6,
+                        'cache_write':None if write is None else write*1e6}
+              for slug in {m.get('id'), m.get('canonical_slug')} - {None, ''}:
+                  snapshot[slug] = record
+          if not snapshot:
+              raise ValueError('Empty model pricing snapshot')
+          price_history[str(NOW.date())] = snapshot
+          # Preserve prior calendar dates; same-day reruns use the latest successful quote.
+          # Publish a fixed scenario, not observed spend. Cache hit assumption applies to input.
+          OUTPUT = .01
+          CACHE = .90
+          timeline = {}
+          for d, snap in sorted(price_history.items()):
+              for slug, prices in snap.items():
+                  timeline.setdefault(slug, []).append((d, prices))
+          def reference(slug, d):
+              items = timeline.get(slug, [])
+              if not items:
